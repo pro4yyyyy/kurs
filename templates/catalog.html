@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Каталог мини-групп</h2>
+<table border="1" cellpadding="6">
+  <tr><th>Маршрут</th><th>Город</th><th>Гид</th><th>Мест осталось</th><th>Цена</th><th>Действие</th></tr>
+  {% for t in tours %}
+  <tr>
+    <td>{{ t.title }}</td>
+    <td>{{ t.city }}</td>
+    <td>{{ t.guide.specialization }}</td>
+    <td>{{ t.seats_left }} / {{ t.max_group_size }}</td>
+    <td>{{ t.base_price }} ₽</td>
+    <td><a href="{{ url_for('buy_ticket', tour_id=t.id) }}">Купить</a></td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}

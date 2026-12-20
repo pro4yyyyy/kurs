@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Экскурсии — Защищённая ИС</title>
+</head>
+<body>
+  <nav>
+    <a href="{{ url_for('catalog') }}">Каталог гидов и экскурсий</a> |
+    {% if current_user.is_authenticated %}
+      <a href="{{ url_for('dashboard') }}">Личный кабинет ({{ current_user.role }})</a> |
+      {% if current_user.role == 'admin' %}
+        <a href="{{ url_for('admin_panel') }}">Админ / Аудит ИБ</a> |
+      {% endif %}
+      <form method="post" action="{{ url_for('logout') }}" style="display:inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit">Выйти</button>
+      </form>
+    {% else %}
+      <a href="{{ url_for('login') }}">Вход</a> |
+      <a href="{{ url_for('register') }}">Регистрация</a>
+    {% endif %}
+  </nav>
+  <hr>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for cat, msg in messages %}
+      <p><strong>[{{ cat }}]</strong> {{ msg }}</p>
+    {% endfor %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</body>
+</html>

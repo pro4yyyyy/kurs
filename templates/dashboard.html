@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Личный кабинет</h2>
+<p>ФИО: {{ pii.full_name }} | Телефон: {{ pii.phone }} | Документ: {{ pii.passport }}</p>
+<h3>Билеты</h3>
+<table border="1" cellpadding="6">
+  <tr><th>ID</th><th>Маршрут</th><th>Мест</th><th>Сумма</th><th>HMAC/Цена ок</th><th>Статус</th></tr>
+  {% for tk in tickets %}
+  <tr>
+    <td>{{ tk.id }}</td>
+    <td>{{ tk.tour_id }}</td>
+    <td>{{ tk.seats_count }}</td>
+    <td>{{ tk.total_price }} ₽</td>
+    <td>{{ tk.signature_valid }}</td>
+    <td>{{ tk.status }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}

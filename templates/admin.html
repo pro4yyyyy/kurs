@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Журнал событий ИБ (последние 200)</h2>
+<table border="1" cellpadding="6">
+  <tr><th>Время</th><th>Событие</th><th>User ID</th><th>IP</th><th>Детали</th></tr>
+  {% for l in logs %}
+  <tr>
+    <td>{{ l.created_at }}</td>
+    <td>{{ l.event_type }}</td>
+    <td>{{ l.user_id }}</td>
+    <td>{{ l.ip_address }}</td>
+    <td>{{ l.details }}</td>
+  </tr>
+  {% endfor %}
+</table>
+<h3>Расшифрованные ПДн пользователей (аудируется)</h3>
+<table border="1" cellpadding="6">
+  <tr><th>ID</th><th>Email</th><th>Роль</th><th>ФИО</th><th>Телефон</th><th>Документ</th></tr>
+  {% for u in users %}
+  <tr>
+    <td>{{ u.id }}</td>
+    <td>{{ u.email }}</td>
+    <td>{{ u.role }}</td>
+    <td>{{ users_pii[u.id].full_name }}</td>
+    <td>{{ users_pii[u.id].phone }}</td>
+    <td>{{ users_pii[u.id].passport }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}

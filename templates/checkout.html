@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Покупка билетов: {{ tour.title }}</h2>
+<p>Базовая цена за 1 билет: {{ tour.base_price }} ₽, доступно мест: {{ tour.seats_left }}</p>
+<form method="post">
+  {{ form.hidden_tag() }}
+  <p>{{ form.seats_count.label }} {{ form.seats_count() }}</p>
+  <p>{{ form.client_price.label }} {{ form.client_price(value=tour.base_price) }}</p>
+  <button type="submit">Оплатить</button>
+</form>
+{% endblock %}

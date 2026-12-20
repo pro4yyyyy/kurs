@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block content %}
+<h2>Регистрация (ПДн шифруются Fernet)</h2>
+<form method="post">
+  {{ form.hidden_tag() }}
+  <p>{{ form.email.label }} {{ form.email() }}</p>
+  <p>{{ form.password.label }} {{ form.password() }}</p>
+  <p>{{ form.full_name.label }} {{ form.full_name() }}</p>
+  <p>{{ form.phone.label }} {{ form.phone() }}</p>
+  <p>{{ form.passport.label }} {{ form.passport() }}</p>
+  <button type="submit">Зарегистрироваться</button>
+</form>
+{% endblock %}

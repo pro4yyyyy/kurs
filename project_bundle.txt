@@ -1,0 +1,867 @@
+=== FILE: requirements.txt ===
+Flask==3.1.0
+Flask-SQLAlchemy==3.1.1
+Flask-Login==0.6.3
+Flask-Bcrypt==1.0.1
+Flask-WTF==1.2.2
+WTForms==3.2.1
+psycopg2-binary==2.9.10
+cryptography==44.0.0
+python-dotenv==1.0.1
+Faker==33.1.0
+pytest==8.3.4
+=== END FILE ===
+
+=== FILE: .env.example ===
+FLASK_SECRET_KEY=change-this-to-a-long-random-secret-key
+PRICE_HMAC_SECRET=change-this-to-another-long-random-hmac-key
+# Сгенерировать ключ Fernet: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+FERNET_KEY=REPLACE_WITH_FERNET_KEY
+DATABASE_URL=postgresql+psycopg2://postgres:postgres@localhost:5432/excursions_db
+COOKIE_SECURE=false
+=== END FILE ===
+
+=== FILE: config.py ===
+import os
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+class Config:
+    SECRET_KEY = os.getenv("FLASK_SECRET_KEY", "dev-secret-change-me")
+    PRICE_HMAC_SECRET = os.getenv("PRICE_HMAC_SECRET", "dev-hmac-secret-change-me")
+    FERNET_KEY = os.getenv("FERNET_KEY", "")
+
+    SQLALCHEMY_DATABASE_URI = os.getenv(
+        "DATABASE_URL",
+        "postgresql+psycopg2://postgres:postgres@localhost:5432/excursions_db",
+    )
+    SQLALCHEMY_TRACK_MODIFICATIONS = False
+
+    SESSION_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SAMESITE = "Lax"
+    SESSION_COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true"
+    REMEMBER_COOKIE_HTTPONLY = True
+    REMEMBER_COOKIE_SAMESITE = "Lax"
+    WTF_CSRF_ENABLED = True
+=== END FILE ===
+
+=== FILE: crypto_utils.py ===
+import base64
+import hashlib
+import hmac
+from cryptography.fernet import Fernet, InvalidToken
+
+
+def derive_fernet_key(raw_key: str) -> bytes:
+    if raw_key:
+        candidate = raw_key.strip().encode("utf-8")
+        try:
+            Fernet(candidate)
+            return candidate
+        except Exception:
+            digest = hashlib.sha256(candidate).digest()
+            return base64.urlsafe_b64encode(digest)
+    digest = hashlib.sha256(b"default-dev-fernet-key").digest()
+    return base64.urlsafe_b64encode(digest)
+
+
+class FieldCipher:
+    def __init__(self, raw_key: str):
+        self._fernet = Fernet(derive_fernet_key(raw_key))
+
+    def encrypt(self, value: str | None) -> str | None:
+        if value is None or value == "":
+            return None
+        return self._fernet.encrypt(value.encode("utf-8")).decode("utf-8")
+
+    def decrypt(self, token: str | None) -> str | None:
+        if not token:
+            return None
+        try:
+            return self._fernet.decrypt(token.encode("utf-8")).decode("utf-8")
+        except InvalidToken:
+            return "[DECRYPTION_ERROR]"
+
+
+def compute_price_hmac(secret_key: str, tour_id: int, base_price: str) -> str:
+    payload = f"{tour_id}:{base_price}".encode("utf-8")
+    return hmac.new(secret_key.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+
+
+def verify_price_hmac(secret_key: str, tour_id: int, base_price: str, signature: str | None) -> bool:
+    if not signature:
+        return False
+    expected = compute_price_hmac(secret_key, tour_id, base_price)
+    return hmac.compare_digest(expected, signature)
+=== END FILE ===
+
+=== FILE: models.py ===
+from datetime import datetime
+from flask_login import UserMixin
+from flask_sqlalchemy import SQLAlchemy
+
+db = SQLAlchemy()
+
+
+class User(UserMixin, db.Model):
+    __tablename__ = "users"
+
+    id = db.Column(db.Integer, primary_key=True)
+    email = db.Column(db.String(180), unique=True, nullable=False, index=True)
+    password_hash = db.Column(db.String(255), nullable=False)
+    role = db.Column(db.String(20), nullable=False, default="client")  # guest, client, staff, admin
+
+    full_name_enc = db.Column(db.Text, nullable=True)
+    phone_enc = db.Column(db.Text, nullable=True)
+    passport_enc = db.Column(db.Text, nullable=True)
+
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+    tickets = db.relationship("Ticket", backref="user", lazy=True)
+    guide_profile = db.relationship("Guide", backref="user", uselist=False, lazy=True)
+
+    def set_pii(self, cipher, full_name: str | None, phone: str | None, passport: str | None):
+        if full_name is not None:
+            self.full_name_enc = cipher.encrypt(full_name)
+        if phone is not None:
+            self.phone_enc = cipher.encrypt(phone)
+        if passport is not None:
+            self.passport_enc = cipher.encrypt(passport)
+
+    def get_pii(self, cipher) -> dict:
+        return {
+            "full_name": cipher.decrypt(self.full_name_enc),
+            "phone": cipher.decrypt(self.phone_enc),
+            "passport": cipher.decrypt(self.passport_enc),
+        }
+
+
+class Guide(db.Model):
+    __tablename__ = "guides"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False)
+    specialization = db.Column(db.String(120), nullable=False)
+    bio = db.Column(db.Text, nullable=False)
+    rating = db.Column(db.Numeric(3, 2), nullable=False, default=4.80)
+    is_active = db.Column(db.Boolean, default=True, nullable=False)
+
+    tours = db.relationship("Tour", backref="guide", lazy=True)
+
+
+class Tour(db.Model):
+    __tablename__ = "tours"
+
+    id = db.Column(db.Integer, primary_key=True)
+    guide_id = db.Column(db.Integer, db.ForeignKey("guides.id"), nullable=False)
+    title = db.Column(db.String(200), nullable=False)
+    city = db.Column(db.String(100), nullable=False, default="Москва")
+    tour_date = db.Column(db.DateTime, nullable=False)
+    max_group_size = db.Column(db.Integer, nullable=False, default=8)
+    seats_left = db.Column(db.Integer, nullable=False, default=8)
+    base_price = db.Column(db.Numeric(10, 2), nullable=False)
+    price_hmac = db.Column(db.String(64), nullable=False)
+
+    tickets = db.relationship("Ticket", backref="tour", lazy=True)
+
+
+class Ticket(db.Model):
+    __tablename__ = "tickets"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    tour_id = db.Column(db.Integer, db.ForeignKey("tours.id"), nullable=False, index=True)
+    seats_count = db.Column(db.Integer, nullable=False, default=1)
+    unit_price_snapshot = db.Column(db.Numeric(10, 2), nullable=False)
+    total_price = db.Column(db.Numeric(10, 2), nullable=False)
+    signature_valid = db.Column(db.Boolean, default=True, nullable=False)
+    status = db.Column(db.String(20), default="PAID", nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+
+class SecurityLog(db.Model):
+    __tablename__ = "security_logs"
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True, index=True)
+    event_type = db.Column(db.String(50), nullable=False, index=True)
+    ip_address = db.Column(db.String(64), nullable=True)
+    user_agent = db.Column(db.String(255), nullable=True)
+    details = db.Column(db.Text, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+=== END FILE ===
+
+=== FILE: app.py ===
+import json
+from decimal import Decimal, InvalidOperation
+from functools import wraps
+
+from flask import Flask, abort, flash, jsonify, redirect, render_template, request, url_for
+from flask_bcrypt import Bcrypt
+from flask_login import LoginManager, current_user, login_required, login_user, logout_user
+from flask_wtf import FlaskForm
+from flask_wtf.csrf import CSRFProtect
+from wtforms import IntegerField, PasswordField, StringField
+from wtforms.validators import DataRequired, Email, Length, NumberRange
+
+from config import Config
+from crypto_utils import FieldCipher, compute_price_hmac, verify_price_hmac
+from models import Guide, SecurityLog, Ticket, Tour, User, db
+
+app = Flask(__name__)
+app.config.from_object(Config)
+
+db.init_app(app)
+bcrypt = Bcrypt(app)
+csrf = CSRFProtect(app)
+login_manager = LoginManager(app)
+login_manager.login_view = "login"
+cipher = FieldCipher(app.config["FERNET_KEY"])
+
+
+@login_manager.user_loader
+def load_user(user_id: str):
+    return db.session.get(User, int(user_id))
+
+
+def log_security_event(event_type: str, details: dict, user_id: int | None = None):
+    entry = SecurityLog(
+        user_id=user_id if user_id is not None else (current_user.id if current_user.is_authenticated else None),
+        event_type=event_type,
+        ip_address=request.remote_addr if request else None,
+        user_agent=(request.headers.get("User-Agent", "")[:250] if request else None),
+        details=json.dumps(details, ensure_ascii=False),
+    )
+    db.session.add(entry)
+    db.session.commit()
+
+
+def roles_required(*roles):
+    def decorator(fn):
+        @wraps(fn)
+        @login_required
+        def wrapper(*args, **kwargs):
+            if current_user.role not in roles:
+                log_security_event(
+                    "RBAC_DENIED",
+                    {"path": request.path, "role": current_user.role, "required": list(roles)},
+                )
+                abort(403)
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+class LoginForm(FlaskForm):
+    email = StringField("Email", validators=[DataRequired(), Email()])
+    password = PasswordField("Пароль", validators=[DataRequired()])
+
+
+class RegisterForm(FlaskForm):
+    email = StringField("Email", validators=[DataRequired(), Email()])
+    password = PasswordField("Пароль", validators=[DataRequired(), Length(min=8, max=128)])
+    full_name = StringField("ФИО", validators=[DataRequired(), Length(min=2, max=150)])
+    phone = StringField("Телефон", validators=[DataRequired(), Length(min=5, max=32)])
+    passport = StringField("Паспорт / документ", validators=[DataRequired(), Length(min=4, max=32)])
+
+
+class BuyTicketForm(FlaskForm):
+    seats_count = IntegerField("Билетов в мини-группе", validators=[DataRequired(), NumberRange(min=1, max=10)])
+    client_price = StringField("Цена (проверяется сервером)")
+
+
+@app.route("/")
+def catalog():
+    tours = Tour.query.order_by(Tour.tour_date.asc()).limit(100).all()
+    guides = Guide.query.filter_by(is_active=True).all()
+    return render_template("catalog.html", tours=tours, guides=guides)
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    form = RegisterForm()
+    if form.validate_on_submit():
+        email = form.email.data.strip().lower()
+        if User.query.filter_by(email=email).first():
+            flash("Пользователь с таким email уже существует.", "danger")
+            return render_template("register.html", form=form)
+
+        pw_hash = bcrypt.generate_password_hash(form.password.data).decode("utf-8")
+        user = User(email=email, password_hash=pw_hash, role="client")
+        user.set_pii(cipher, form.full_name.data.strip(), form.phone.data.strip(), form.passport.data.strip())
+        db.session.add(user)
+        db.session.commit()
+
+        log_security_event("USER_REGISTER", {"email": email}, user_id=user.id)
+        login_user(user)
+        flash("Регистрация выполнена, ПДн зашифрованы.", "success")
+        return redirect(url_for("dashboard"))
+    return render_template("register.html", form=form)
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    form = LoginForm()
+    if form.validate_on_submit():
+        email = form.email.data.strip().lower()
+        user = User.query.filter_by(email=email).first()
+        if user and bcrypt.check_password_hash(user.password_hash, form.password.data):
+            login_user(user)
+            log_security_event("LOGIN_SUCCESS", {"email": email}, user_id=user.id)
+            return redirect(url_for("dashboard"))
+        log_security_event("LOGIN_FAIL", {"email": email})
+        flash("Неверный email или пароль.", "danger")
+    return render_template("login.html", form=form)
+
+
+@app.route("/logout", methods=["POST"])
+@login_required
+def logout():
+    uid = current_user.id
+    logout_user()
+    log_security_event("LOGOUT", {}, user_id=uid)
+    return redirect(url_for("catalog"))
+
+
+@app.route("/tour/<int:tour_id>/buy", methods=["GET", "POST"])
+@roles_required("client", "admin")
+def buy_ticket(tour_id: int):
+    tour = db.session.get(Tour, tour_id)
+    if not tour:
+        abort(404)
+
+    form = BuyTicketForm()
+    if form.validate_on_submit():
+        seats = form.seats_count.data
+        base_str = f"{Decimal(tour.base_price):.2f}"
+        hmac_ok = verify_price_hmac(app.config["PRICE_HMAC_SECRET"], tour.id, base_str, tour.price_hmac)
+
+        expected_total = (Decimal(tour.base_price) * Decimal(seats)).quantize(Decimal("0.01"))
+        client_price_raw = (form.client_price.data or "").strip()
+        tampered = False
+
+        if client_price_raw:
+            try:
+                client_total = Decimal(client_price_raw).quantize(Decimal("0.01"))
+                if client_total != expected_total:
+                    tampered = True
+                    log_security_event(
+                        "PRICE_TAMPER",
+                        {
+                            "tour_id": tour.id,
+                            "seats_count": seats,
+                            "client_price": str(client_total),
+                            "expected_total": str(expected_total),
+                        },
+                    )
+            except InvalidOperation:
+                tampered = True
+
+        if not hmac_ok:
+            log_security_event("CATALOG_HMAC_MISMATCH", {"tour_id": tour.id})
+            abort(400)
+
+        if tour.seats_left < seats:
+            flash("Недостаточно свободных мест в мини-группе.", "danger")
+            return render_template("checkout.html", tour=tour, form=form)
+
+        tour.seats_left -= seats
+        ticket = Ticket(
+            user_id=current_user.id,
+            tour_id=tour.id,
+            seats_count=seats,
+            unit_price_snapshot=tour.base_price,
+            total_price=expected_total,
+            signature_valid=not tampered,
+            status="PAID",
+        )
+        db.session.add(ticket)
+        db.session.commit()
+
+        if tampered:
+            flash(
+                f"Обнаружена попытка подмены цены! Итоговая сумма пересчитана сервером: {expected_total} руб.",
+                "warning",
+            )
+        else:
+            flash(f"Билеты оформлены. Сумма: {expected_total} руб.", "success")
+        return redirect(url_for("dashboard"))
+
+    return render_template("checkout.html", tour=tour, form=form)
+
+
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    if current_user.role == "admin":
+        tickets = Ticket.query.order_by(Ticket.created_at.desc()).limit(100).all()
+    else:
+        tickets = Ticket.query.filter_by(user_id=current_user.id).order_by(Ticket.created_at.desc()).all()
+
+    pii = current_user.get_pii(cipher)
+    return render_template("dashboard.html", tickets=tickets, pii=pii)
+
+
+@app.route("/tickets/<int:ticket_id>")
+@login_required
+def ticket_detail(ticket_id: int):
+    ticket = db.session.get(Ticket, ticket_id)
+    if not ticket:
+        abort(404)
+    if current_user.role not in ("admin", "staff") and ticket.user_id != current_user.id:
+        log_security_event("IDOR_ATTEMPT", {"ticket_id": ticket_id, "owner_id": ticket.user_id})
+        abort(403)
+    return jsonify(
+        {
+            "id": ticket.id,
+            "tour_id": ticket.tour_id,
+            "seats_count": ticket.seats_count,
+            "total_price": str(ticket.total_price),
+            "status": ticket.status,
+            "signature_valid": ticket.signature_valid,
+        }
+    )
+
+
+@app.route("/admin")
+@roles_required("admin")
+def admin_panel():
+    logs = SecurityLog.query.order_by(SecurityLog.created_at.desc()).limit(200).all()
+    users = User.query.order_by(User.id.asc()).limit(50).all()
+    users_pii = {u.id: u.get_pii(cipher) for u in users}
+    log_security_event("PII_DECRYPT", {"admin_id": current_user.id, "users_count": len(users)})
+    return render_template("admin.html", logs=logs, users=users, users_pii=users_pii)
+
+
+if __name__ == "__main__":
+    with app.app_context():
+        db.create_all()
+    app.run(host="127.0.0.1", port=5000, debug=False)
+=== END FILE ===
+
+=== FILE: seed_db.py ===
+import random
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+from faker import Faker
+
+from app import app, bcrypt, cipher, compute_price_hmac, db
+from models import Guide, SecurityLog, Ticket, Tour, User
+
+fake = Faker("ru_RU")
+
+
+def seed():
+    with app.app_context():
+        db.create_all()
+
+        if Ticket.query.count() >= 5500:
+            print(f"БД уже заполнена: {Ticket.query.count()} билетов.")
+            return
+
+        roles_spec = [
+            ("admin@excursions.local", "AdminPass123!", "admin"),
+            ("guide@excursions.local", "GuidePass123!", "staff"),
+            ("client@excursions.local", "ClientPass123!", "client"),
+        ]
+        users = []
+        for email, pwd, role in roles_spec:
+            u = User.query.filter_by(email=email).first()
+            if not u:
+                u = User(
+                    email=email,
+                    password_hash=bcrypt.generate_password_hash(pwd).decode("utf-8"),
+                    role=role,
+                )
+                u.set_pii(cipher, fake.name(), fake.phone_number(), fake.passport_number())
+                db.session.add(u)
+            users.append(u)
+
+        for _ in range(30):
+            email = fake.unique.email()
+            u = User(
+                email=email,
+                password_hash=bcrypt.generate_password_hash("TouristPass123!").decode("utf-8"),
+                role="client",
+            )
+            u.set_pii(cipher, fake.name(), fake.phone_number(), fake.passport_number())
+            db.session.add(u)
+            users.append(u)
+
+        db.session.commit()
+
+        staff_users = [u for u in users if u.role in ("staff", "admin")]
+        specializations = ["История и архитектура", "Гастрономия", "Арт-маршруты", "Природа и трекинг"]
+        guides = []
+        for i in range(15):
+            g = Guide(
+                user_id=staff_users[i % len(staff_users)].id,
+                specialization=specializations[i % len(specializations)],
+                bio=fake.sentence(nb_words=12),
+                rating=Decimal(str(round(random.uniform(4.4, 5.0), 2))),
+                is_active=True,
+            )
+            guides.append(g)
+        db.session.add_all(guides)
+        db.session.commit()
+
+        cities = ["Москва", "Санкт-Петербург", "Казань", "Сочи", "Калининград"]
+        tours = []
+        for i in range(60):
+            base_price = Decimal(str(random.choice([1500, 2200, 3000, 4500, 6000])))
+            max_sz = random.choice([6, 8, 10])
+            t = Tour(
+                guide_id=guides[i % len(guides)].id,
+                title=f"Мини-группа: {fake.catch_phrase()}",
+                city=cities[i % len(cities)],
+                tour_date=datetime.utcnow() + timedelta(days=random.randint(1, 90)),
+                max_group_size=max_sz,
+                seats_left=random.randint(1, max_sz),
+                base_price=base_price,
+                price_hmac="",
+            )
+            db.session.add(t)
+            db.session.flush()
+            t.price_hmac = compute_price_hmac(
+                app.config["PRICE_HMAC_SECRET"], t.id, f"{base_price:.2f}"
+            )
+            tours.append(t)
+        db.session.commit()
+
+        client_users = [u for u in users if u.role == "client"]
+        statuses = ["PAID", "PAID", "PAID", "CANCELLED", "PENDING"]
+        tickets_batch = []
+        logs_batch = []
+        now = datetime.utcnow()
+
+        for i in range(5600):
+            tour = random.choice(tours)
+            user = random.choice(client_users)
+            seats = random.randint(1, 4)
+            unit_price = tour.base_price
+            total_price = (unit_price * seats).quantize(Decimal("0.01"))
+            tampered = random.random() < 0.03
+
+            tickets_batch.append(
+                Ticket(
+                    user_id=user.id,
+                    tour_id=tour.id,
+                    seats_count=seats,
+                    unit_price_snapshot=unit_price,
+                    total_price=total_price,
+                    signature_valid=not tampered,
+                    status=random.choice(statuses),
+                    created_at=now - timedelta(days=random.randint(0, 120)),
+                )
+            )
+
+            if tampered:
+                logs_batch.append(
+                    SecurityLog(
+                        user_id=user.id,
+                        event_type="PRICE_TAMPER",
+                        ip_address=fake.ipv4(),
+                        user_agent="Mozilla/5.0",
+                        details=f'{{"tour_id": {tour.id}, "expected": "{total_price}", "client_price": "1.00"}}',
+                        created_at=now - timedelta(days=random.randint(0, 120)),
+                    )
+                )
+
+            if len(tickets_batch) >= 1000:
+                db.session.bulk_save_objects(tickets_batch)
+                tickets_batch.clear()
+                db.session.commit()
+
+        if tickets_batch:
+            db.session.bulk_save_objects(tickets_batch)
+        if logs_batch:
+            db.session.bulk_save_objects(logs_batch)
+        db.session.commit()
+
+        print(f"Готово: {Ticket.query.count()} билетов, {SecurityLog.query.count()} записей логов.")
+
+
+if __name__ == "__main__":
+    seed()
+=== END FILE ===
+
+=== FILE: tests/test_security.py ===
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+import pytest
+
+from app import app, bcrypt, compute_price_hmac, db
+from models import Guide, SecurityLog, Ticket, Tour, User
+
+
+@pytest.fixture()
+def client():
+    app.config["TESTING"] = True
+    app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite:///:memory:"
+    app.config["WTF_CSRF_ENABLED"] = False
+
+    with app.app_context():
+        db.create_all()
+        u_client = User(
+            email="tourist@test.local",
+            password_hash=bcrypt.generate_password_hash("Secret123!").decode("utf-8"),
+            role="client",
+        )
+        u_other = User(
+            email="other@test.local",
+            password_hash=bcrypt.generate_password_hash("Secret123!").decode("utf-8"),
+            role="client",
+        )
+        u_admin = User(
+            email="admin@test.local",
+            password_hash=bcrypt.generate_password_hash("Admin123!").decode("utf-8"),
+            role="admin",
+        )
+        db.session.add_all([u_client, u_other, u_admin])
+        db.session.flush()
+
+        guide = Guide(user_id=u_admin.id, specialization="История", bio="Гид", is_active=True)
+        db.session.add(guide)
+        db.session.flush()
+
+        base = Decimal("2000.00")
+        tour = Tour(
+            guide_id=guide.id,
+            title="Экскурсия по центру",
+            city="Москва",
+            tour_date=datetime.utcnow() + timedelta(days=5),
+            max_group_size=8,
+            seats_left=8,
+            base_price=base,
+            price_hmac="",
+        )
+        db.session.add(tour)
+        db.session.flush()
+        tour.price_hmac = compute_price_hmac(app.config["PRICE_HMAC_SECRET"], tour.id, f"{base:.2f}")
+
+        ticket_other = Ticket(
+            user_id=u_other.id,
+            tour_id=tour.id,
+            seats_count=1,
+            unit_price_snapshot=base,
+            total_price=base,
+            status="PAID",
+        )
+        db.session.add(ticket_other)
+        db.session.commit()
+
+        yield app.test_client(), tour.id, ticket_other.id
+        db.session.remove()
+        db.drop_all()
+
+
+def login(test_client, email: str, password: str):
+    return test_client.post("/login", data={"email": email, "password": password}, follow_redirects=True)
+
+
+def test_rbac_blocks_guest_and_client_from_admin(client):
+    tc, _, _ = client
+    resp_guest = tc.get("/admin")
+    assert resp_guest.status_code in (302, 401)
+
+    login(tc, "tourist@test.local", "Secret123!")
+    resp_client = tc.get("/admin")
+    assert resp_client.status_code == 403
+
+
+def test_idor_prevents_reading_other_user_ticket(client):
+    tc, _, other_ticket_id = client
+    login(tc, "tourist@test.local", "Secret123!")
+    resp = tc.get(f"/tickets/{other_ticket_id}")
+    assert resp.status_code == 403
+
+    with app.app_context():
+        assert SecurityLog.query.filter_by(event_type="IDOR_ATTEMPT").count() == 1
+
+
+def test_price_tampering_recalculated_and_logged(client):
+    tc, tour_id, _ = client
+    login(tc, "tourist@test.local", "Secret123!")
+
+    resp = tc.post(
+        f"/tour/{tour_id}/buy",
+        data={"seats_count": 2, "client_price": "1.00"},
+        follow_redirects=True,
+    )
+    assert resp.status_code == 200
+
+    with app.app_context():
+        ticket = Ticket.query.order_by(Ticket.id.desc()).first()
+        assert ticket.total_price == Decimal("4000.00")
+        assert ticket.signature_valid is False
+        assert SecurityLog.query.filter_by(event_type="PRICE_TAMPER").count() == 1
+
+
+def test_xss_escaped_in_catalog(client):
+    tc, tour_id, _ = client
+    with app.app_context():
+        tour = db.session.get(Tour, tour_id)
+        tour.title = "<script>alert(1)</script>"
+        db.session.commit()
+
+    resp = tc.get("/")
+    assert b"<script>alert(1)</script>" not in resp.data
+    assert b"&lt;script&gt;alert(1)&lt;/script&gt;" in resp.data
+=== END FILE ===
+
+=== FILE: templates/base.html ===
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>Экскурсии — Защищённая ИС</title>
+</head>
+<body>
+  <nav>
+    <a href="{{ url_for('catalog') }}">Каталог гидов и экскурсий</a> |
+    {% if current_user.is_authenticated %}
+      <a href="{{ url_for('dashboard') }}">Личный кабинет ({{ current_user.role }})</a> |
+      {% if current_user.role == 'admin' %}
+        <a href="{{ url_for('admin_panel') }}">Админ / Аудит ИБ</a> |
+      {% endif %}
+      <form method="post" action="{{ url_for('logout') }}" style="display:inline">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <button type="submit">Выйти</button>
+      </form>
+    {% else %}
+      <a href="{{ url_for('login') }}">Вход</a> |
+      <a href="{{ url_for('register') }}">Регистрация</a>
+    {% endif %}
+  </nav>
+  <hr>
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for cat, msg in messages %}
+      <p><strong>[{{ cat }}]</strong> {{ msg }}</p>
+    {% endfor %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</body>
+</html>
+=== END FILE ===
+
+=== FILE: templates/catalog.html ===
+{% extends "base.html" %}
+{% block content %}
+<h2>Каталог мини-групп</h2>
+<table border="1" cellpadding="6">
+  <tr><th>Маршрут</th><th>Город</th><th>Гид</th><th>Мест осталось</th><th>Цена</th><th>Действие</th></tr>
+  {% for t in tours %}
+  <tr>
+    <td>{{ t.title }}</td>
+    <td>{{ t.city }}</td>
+    <td>{{ t.guide.specialization }}</td>
+    <td>{{ t.seats_left }} / {{ t.max_group_size }}</td>
+    <td>{{ t.base_price }} ₽</td>
+    <td><a href="{{ url_for('buy_ticket', tour_id=t.id) }}">Купить</a></td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}
+=== END FILE ===
+
+=== FILE: templates/checkout.html ===
+{% extends "base.html" %}
+{% block content %}
+<h2>Покупка билетов: {{ tour.title }}</h2>
+<p>Базовая цена за 1 билет: {{ tour.base_price }} ₽, доступно мест: {{ tour.seats_left }}</p>
+<form method="post">
+  {{ form.hidden_tag() }}
+  <p>{{ form.seats_count.label }} {{ form.seats_count() }}</p>
+  <p>{{ form.client_price.label }} {{ form.client_price(value=tour.base_price) }}</p>
+  <button type="submit">Оплатить</button>
+</form>
+{% endblock %}
+=== END FILE ===
+
+=== FILE: templates/login.html ===
+{% extends "base.html" %}
+{% block content %}
+<h2>Вход</h2>
+<form method="post">
+  {{ form.hidden_tag() }}
+  <p>{{ form.email.label }} {{ form.email() }}</p>
+  <p>{{ form.password.label }} {{ form.password() }}</p>
+  <button type="submit">Войти</button>
+</form>
+{% endblock %}
+=== END FILE ===
+
+=== FILE: templates/register.html ===
+{% extends "base.html" %}
+{% block content %}
+<h2>Регистрация (ПДн шифруются Fernet)</h2>
+<form method="post">
+  {{ form.hidden_tag() }}
+  <p>{{ form.email.label }} {{ form.email() }}</p>
+  <p>{{ form.password.label }} {{ form.password() }}</p>
+  <p>{{ form.full_name.label }} {{ form.full_name() }}</p>
+  <p>{{ form.phone.label }} {{ form.phone() }}</p>
+  <p>{{ form.passport.label }} {{ form.passport() }}</p>
+  <button type="submit">Зарегистрироваться</button>
+</form>
+{% endblock %}
+=== END FILE ===
+
+=== FILE: templates/dashboard.html ===
+{% extends "base.html" %}
+{% block content %}
+<h2>Личный кабинет</h2>
+<p>ФИО: {{ pii.full_name }} | Телефон: {{ pii.phone }} | Документ: {{ pii.passport }}</p>
+<h3>Билеты</h3>
+<table border="1" cellpadding="6">
+  <tr><th>ID</th><th>Маршрут</th><th>Мест</th><th>Сумма</th><th>HMAC/Цена ок</th><th>Статус</th></tr>
+  {% for tk in tickets %}
+  <tr>
+    <td>{{ tk.id }}</td>
+    <td>{{ tk.tour_id }}</td>
+    <td>{{ tk.seats_count }}</td>
+    <td>{{ tk.total_price }} ₽</td>
+    <td>{{ tk.signature_valid }}</td>
+    <td>{{ tk.status }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}
+=== END FILE ===
+
+=== FILE: templates/admin.html ===
+{% extends "base.html" %}
+{% block content %}
+<h2>Журнал событий ИБ (последние 200)</h2>
+<table border="1" cellpadding="6">
+  <tr><th>Время</th><th>Событие</th><th>User ID</th><th>IP</th><th>Детали</th></tr>
+  {% for l in logs %}
+  <tr>
+    <td>{{ l.created_at }}</td>
+    <td>{{ l.event_type }}</td>
+    <td>{{ l.user_id }}</td>
+    <td>{{ l.ip_address }}</td>
+    <td>{{ l.details }}</td>
+  </tr>
+  {% endfor %}
+</table>
+<h3>Расшифрованные ПДн пользователей (аудируется)</h3>
+<table border="1" cellpadding="6">
+  <tr><th>ID</th><th>Email</th><th>Роль</th><th>ФИО</th><th>Телефон</th><th>Документ</th></tr>
+  {% for u in users %}
+  <tr>
+    <td>{{ u.id }}</td>
+    <td>{{ u.email }}</td>
+    <td>{{ u.role }}</td>
+    <td>{{ users_pii[u.id].full_name }}</td>
+    <td>{{ users_pii[u.id].phone }}</td>
+    <td>{{ users_pii[u.id].passport }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endblock %}
+=== END FILE ===
